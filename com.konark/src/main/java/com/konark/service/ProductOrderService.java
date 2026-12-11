@@ -6,6 +6,13 @@ import java.util.Date;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.Set;
+import java.util.HashSet;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Arrays;
 
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Isolation;
@@ -58,8 +65,19 @@ public class ProductOrderService {
 	public List<DraftOrderSummaryModel> getDrafts(String username) {
 		List<DraftOrderSummaryModel> drafts = new ArrayList<>();
 		java.util.Set<String> representedStoreVendors = new java.util.HashSet<>();
-		for (ProductOrderEntity entity : productOrderRepository
-				.findByCreatedByAndOrderStatusOrderByOrderDateDesc(username, "DRAFT")) {
+		List<ProductOrderEntity> entities = productOrderRepository
+				.findByCreatedByAndOrderStatusOrderByOrderDateDesc(username, "DRAFT");
+		Set<String> storeIds = new HashSet<>();
+		Set<String> vendorIds = new HashSet<>();
+		for (ProductOrderEntity entity : entities) {
+			if (entity.getStoreID() != null) storeIds.add(entity.getStoreID());
+			if (entity.getVendorNumber() != null) vendorIds.add(entity.getVendorNumber());
+		}
+		Map<String, StoreEntity> stores = new HashMap<>();
+		Map<String, VendorEntity> vendors = new HashMap<>();
+		if (!storeIds.isEmpty()) storeRepository.findAllById(storeIds).forEach(store -> stores.put(store.getStoreID(), store));
+		if (!vendorIds.isEmpty()) vendorRepository.findAllById(vendorIds).forEach(vendor -> vendors.put(vendor.getVendorNumber(), vendor));
+		for (ProductOrderEntity entity : entities) {
 			String storeVendorKey = String.valueOf(entity.getStoreID()) + "\u0000" + entity.getVendorNumber();
 			if (!representedStoreVendors.add(storeVendorKey)) {
 				continue;
@@ -67,10 +85,10 @@ public class ProductOrderService {
 			DraftOrderSummaryModel draft = new DraftOrderSummaryModel();
 			draft.setProductOrderID(entity.getOrderID().toString());
 			draft.setStoreID(entity.getStoreID());
-			storeRepository.findById(entity.getStoreID())
+			Optional.ofNullable(stores.get(entity.getStoreID()))
 					.ifPresent(store -> draft.setStoreName(store.getStoreName()));
 			draft.setVendorNumber(entity.getVendorNumber());
-			vendorRepository.findById(entity.getVendorNumber())
+			Optional.ofNullable(vendors.get(entity.getVendorNumber()))
 					.ifPresent(vendor -> draft.setVendorName(vendor.getCompany()));
 			draft.setOrderDate(entity.getOrderDate());
 			draft.setTotalCost(entity.getTotalCost());
@@ -115,22 +133,31 @@ public class ProductOrderService {
 		newProductOrder.setVendorNumber(productOrderModel.getVendorNumber());
 		newProductOrder.setOrderStatus(commitOrder ? "COMMITTED" : "DRAFT");
 		newProductOrder.setCreatedBy(username);
-		newProductOrder.getProductOrderItems().clear();
+		Map<List<String>, Deque<ProductOrderItemEntity>> existingItems = new HashMap<>();
+		for (ProductOrderItemEntity item : newProductOrder.getProductOrderItems()) {
+			existingItems.computeIfAbsent(Arrays.asList(item.getItemNumber(), item.getVendorPartNumber()), key -> new ArrayDeque<>()).add(item);
+		}
+		Set<ProductOrderItemEntity> retainedItems = new HashSet<>();
 
 		for (ProductItemModel productItemModel : productOrderModel.getProductItems()) {
 			if (productItemModel.getQuantityOrdered() == null
 					|| new BigDecimal(productItemModel.getQuantityOrdered()).compareTo(BigDecimal.ZERO) <= 0) {
 				continue;
 			}
-			ProductOrderItemEntity productOrderItem = new ProductOrderItemEntity();
+			Deque<ProductOrderItemEntity> matches = existingItems.get(Arrays.asList(productItemModel.getItemNumber(), productItemModel.getVendorPartNumber()));
+			ProductOrderItemEntity productOrderItem = matches == null || matches.isEmpty()
+					? new ProductOrderItemEntity() : matches.removeFirst();
 			productOrderItem.setItemName(productItemModel.getItemName());
 			productOrderItem.setItemNumber(productItemModel.getItemNumber());
 			productOrderItem.setVendorPartNumber(productItemModel.getVendorPartNumber());
 
 			productOrderItem.setQuantityOrdered(productItemModel.getQuantityOrdered());
-			productOrderItem.setProductOrderEntity(newProductOrder);
 
-			newProductOrder.getProductOrderItems().add(productOrderItem);
+			if (productOrderItem.getProductOrderEntity() == null) {
+				productOrderItem.setProductOrderEntity(newProductOrder);
+				newProductOrder.getProductOrderItems().add(productOrderItem);
+			}
+			retainedItems.add(productOrderItem);
 
 			if (productItemModel.getQuantityOrdered() != null && productItemModel.getCaseCost() != null) {
 
@@ -145,6 +172,7 @@ public class ProductOrderService {
 
 		}
 
+		newProductOrder.getProductOrderItems().removeIf(item -> !retainedItems.contains(item));
 		newProductOrder.setTotalCost(totalCost);
 		productOrderRepository.save(newProductOrder);		
 		newProductOrder.setTotalCost(totalCost.stripTrailingZeros());
@@ -174,16 +202,17 @@ public class ProductOrderService {
 		if (productOrderModel.getProductOrderID() != null && !productOrderModel.getProductOrderID().trim().isEmpty()) {
 			try {
 				Long orderID = Long.valueOf(productOrderModel.getProductOrderID());
-				Optional<ProductOrderEntity> existing = productOrderRepository.findById(orderID);
+				Optional<ProductOrderEntity> existing = productOrderRepository.findByIdForUpdate(orderID);
 				if (existing.isPresent() && "DRAFT".equalsIgnoreCase(existing.get().getOrderStatus())
 						&& username.equals(existing.get().getCreatedBy())
 						&& java.util.Objects.equals(productOrderModel.getStoreID(), existing.get().getStoreID())
 						&& java.util.Objects.equals(productOrderModel.getVendorNumber(), existing.get().getVendorNumber())) {
 					return existing.get();
 				}
-			} catch (NumberFormatException ignored) {
-				// Treat malformed draft ids as a new draft rather than updating an existing order.
+			} catch (NumberFormatException invalid) {
+				throw new IllegalArgumentException("Invalid draft ID", invalid);
 			}
+			throw new IllegalStateException("Draft no longer available. Reload before editing.");
 		}
 		if (productOrderModel.getStoreID() != null && productOrderModel.getVendorNumber() != null) {
 			Optional<ProductOrderEntity> matchingDraft = productOrderRepository
