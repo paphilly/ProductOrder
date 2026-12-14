@@ -30,6 +30,7 @@ import com.konark.model.ProductItemModel;
 import com.konark.model.ProductOrderModel;
 import com.konark.model.VendorItemModel;
 import com.konark.repository.InventoryRepository;
+import com.konark.repository.ProductOrderRepository;
 import com.konark.repository.VendorItemRepository;
 import com.konark.repository.VendorRepository;
 
@@ -51,6 +52,9 @@ public class VendorItemService {
 
 	@Autowired
 	private InventoryRepository inventoryRepository;
+
+	@Autowired
+	private ProductOrderRepository productOrderRepository;
 
 	public VendorItemModel getVendorItemsByVendorNumber(String vendorNumber) {
 
@@ -160,10 +164,13 @@ public class VendorItemService {
 //		 List<VendorInventoryProjection> results = vendorItemRepository.findByStoreIdAndVendorNumber(storeID, vendorNumber);
 
 		 List<VendorInventoryProjection> vendorItemResults = vendorItemRepository.findConsolidatedItemsByVendorNumber( vendorNumber, storeID);
+		Map<String, java.math.BigDecimal> recentlyOrderedByItem = new HashMap<>();
+		for (Object[] row : productOrderRepository.findRecentlyOrderedQuantitiesByStore(storeID)) {
+			if (row[0] != null && row[1] != null) {
+				recentlyOrderedByItem.put(row[0].toString().trim(), new java.math.BigDecimal(row[1].toString()));
+			}
+		}
 
-			try (java.io.FileWriter fw = new java.io.FileWriter("C:/ProductOrder/vendor_item_debug.log", true)) {
-				fw.write("Vendor 8 query results count: " + (vendorItemResults != null ? vendorItemResults.size() : -1) + " for vendor=" + vendorNumber + " store=" + storeID + "\n");
-			} catch (Exception ignored) {}
 
 			vendorItemResults.forEach(vendorItem -> {
 
@@ -179,6 +186,8 @@ public class VendorItemService {
 				productItemModel.setCostPerItem(vendorItem.getCostPer());
 				productItemModel.setCaseCost(vendorItem.getCaseCost());
 				productItemModel.setVendorItemName(vendorItem.getItemName());
+				productItemModel.setRecentlyOrderedQuantity(recentlyOrderedByItem.getOrDefault(
+						vendorItem.getItemNum() == null ? "" : vendorItem.getItemNum().trim(), java.math.BigDecimal.ZERO));
 
 				if (vendorItem.getInStock() != null && !vendorItem.getInStock().trim().isEmpty()) {
 					try {

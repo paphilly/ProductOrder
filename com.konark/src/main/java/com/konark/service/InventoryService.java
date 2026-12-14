@@ -40,6 +40,15 @@ public class InventoryService {
 		return inventoryModel;
 	}
 
+	public InventoryModel searchStoreInventory(String storeID, String query) {
+		String normalizedQuery = query == null ? "" : query.trim();
+		List<InventoryEntity> inventory = normalizedQuery.length() < 2
+				? new ArrayList<>()
+				: inventoryRepository.searchCanonicalByStoreID(storeID, normalizedQuery);
+		inventoryModel.setInventory(inventory);
+		return inventoryModel;
+	}
+
 	public ProductOrderModel getStoreInventoryByItemName(String productName, String storeID) {
 
 		// Exact match only: return inventory rows for the SAME product (case-insensitive).
