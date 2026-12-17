@@ -10,7 +10,7 @@ function ( oj, ko, $ ) {
 
 	//app AJAX Functions
 	var app = {
-			ajax : function ( type, url, done, data, datatype, contentType, headers, sync ) {
+			ajax : function ( type, url, done, data, datatype, contentType, headers, sync, fail ) {
 				var async = true;
 				if ( typeof(sync) == "boolean" ) {
 					async = sync;
@@ -36,6 +36,10 @@ function ( oj, ko, $ ) {
 				} ).done( function (  data, textStatus, request ){
 					   done(data, request); })
 					.fail( function ( jqXHR, textStatus ) {
+						if ( typeof fail === "function" ) {
+							fail( jqXHR, textStatus );
+							return;
+						}
 						if ( 200 == jqXHR.status ) {
 							 done(jqXHR); // when status is 202 accepted
 						}

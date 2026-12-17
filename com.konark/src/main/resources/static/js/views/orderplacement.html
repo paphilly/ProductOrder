@@ -86,7 +86,7 @@
                         <img style = "margin-top : 1em; margin-bottom : 1em;" src="./css/images/loading_small.gif"/>
  -->
 <!--
-                        <oj-progress-bar id="progressCircle" size='md'  value="{{progressValue}}" style = "margin-top : 2em; margin-bottom : 2em;  width: 22.5rem;  "> </oj-progress-bar>
+                        <oj-progress-bar id="progressCircle" size='md' value="-1" style = "margin-top : 2em; margin-bottom : 2em;  width: 22.5rem;  "> </oj-progress-bar>
 -->
                         <img style = "margin-top : 1em; margin-bottom : 1em; width: 6em"  src="./css/images/loading.gif"/>
 
@@ -167,7 +167,7 @@
                                                 <oj-bind-text value="[[row.data.caseCost]]"></oj-bind-text>
                                             </td>
                                             <td style="text-align: center;"  >
-                                                <oj-input-number  :id="[[row.data.vendorNumber +   row.data.vendorPartNumber]]"
+                                                <oj-input-number  :id="[[productIdentity(row.data)]]"
                                                                  :itemnumber="[[row.data.itemNumber]]"
                                                                  min="0" max="100" step="1" value="{{row.data.quantityOrdered}}"
                                                                  step=1
@@ -177,6 +177,9 @@
                                                 </oj-input-number>
                                             </td>
                                             <oj-bind-if test="[[storeInventorySwitchValue()]]">
+                                                <td style="text-align: center;" data-bind="click: function (data) { productTableSelectionListener(row.data.itemNumber) }">
+                                                    <oj-bind-text value="[[row.data.recentlyOrderedQuantity == null ? 0 : row.data.recentlyOrderedQuantity]]"></oj-bind-text>
+                                                </td>
                                                 <td style="text-align: center;"  data-bind="click: function (data) { productTableSelectionListener(row.data.itemNumber) }">
                                                     <oj-bind-text value="[[row.data.quantityInStock == null ? 0 : row.data.quantityInStock]]"></oj-bind-text>
                                                 </td>
