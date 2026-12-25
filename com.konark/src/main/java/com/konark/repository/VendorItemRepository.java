@@ -144,6 +144,7 @@ List<VendorInventoryProjection> findItemsByVendorNumber( @Param("vendorNumber") 
                 FROM vw_AllInventoryVendors link
                 WHERE link.Store_ID = :storeId
                   AND link.Vendor_Number = :vendorNumber
+                  AND link.ItemNum LIKE '610%'
                 UNION ALL
                 SELECT DISTINCT ref.ItemNum, ref.Store_ID, ref.Vendor_Number,
                        ref.CostPer, ref.Case_Cost, ref.NumPerVenCase,
@@ -151,6 +152,7 @@ List<VendorInventoryProjection> findItemsByVendorNumber( @Param("vendorNumber") 
                 FROM vw_AllInventoryVendors ref
                 WHERE ref.Store_ID = '9999'
                   AND ref.Vendor_Number = :vendorNumber
+                  AND ref.ItemNum LIKE '610%'
                   AND NOT EXISTS (
                       SELECT 1 FROM vw_AllInventoryVendors localLink
                       WHERE localLink.Store_ID = :storeId
@@ -158,25 +160,17 @@ List<VendorInventoryProjection> findItemsByVendorNumber( @Param("vendorNumber") 
                         AND (localLink.ItemNum = ref.ItemNum
                              OR localLink.Vendor_Part_Num = ref.Vendor_Part_Num)
                   )
-            ),
-            localLink AS (
-                SELECT DISTINCT ItemNum, Vendor_Number
-                FROM vw_AllInventoryVendors
-                WHERE Store_ID = :storeId
-                  AND Vendor_Number = :vendorNumber
             )
             SELECT
                 vendor.Company AS vendorName,
                 link.ItemNum AS itemNum,
                 link.Store_ID AS storeId,
                 link.Vendor_Number AS vendorNumber,
-                CONVERT(nvarchar(50), COALESCE(NULLIF(link.CostPer, 0), inventory.Cost, 0)) AS costPer,
-                CONVERT(nvarchar(50), COALESCE(NULLIF(link.Case_Cost, 0), NULLIF(link.CostPer, 0), inventory.Cost, 0)) AS caseCost,
+                CONVERT(nvarchar(50), COALESCE(NULLIF(link.CostPer, 0), 0)) AS costPer,
+                CONVERT(nvarchar(50), COALESCE(NULLIF(link.Case_Cost, 0), NULLIF(link.CostPer, 0), 0)) AS caseCost,
                 CONVERT(nvarchar(50), link.NumPerVenCase) AS numPerVenCase,
                 COALESCE(
                     NULLIF(LTRIM(RTRIM(link.Vendor_Part_Num)), ''),
-                    NULLIF(LTRIM(RTRIM(inventory.Vendor_Part_Num)), ''),
-                    NULLIF(LTRIM(RTRIM(referenceInventory.Vendor_Part_Num)), ''),
                     ''
                 ) AS vendorPartNum,
                 COALESCE(inventory.ItemName, referenceInventory.ItemName) AS itemName,
@@ -185,16 +179,16 @@ List<VendorInventoryProjection> findItemsByVendorNumber( @Param("vendorNumber") 
                 COALESCE(inventory.Dept_ID, referenceInventory.Dept_ID) AS deptId,
                 CAST(COALESCE(department.Description, referenceDepartment.Description) AS nvarchar(255)) AS description
             FROM productLink link
-            LEFT JOIN localLink
-              ON localLink.ItemNum = link.ItemNum
-             AND localLink.Vendor_Number = :vendorNumber
-            LEFT JOIN vw_AllInventory inventory
-              ON localLink.ItemNum IS NOT NULL
-             AND inventory.ItemNum = localLink.ItemNum
-             AND inventory.Store_ID = :storeId
-            LEFT JOIN vw_AllInventory referenceInventory
-              ON referenceInventory.ItemNum = link.ItemNum
-             AND referenceInventory.Store_ID = '9999'
+            OUTER APPLY (
+                SELECT MAX(i.ItemName) AS ItemName, MAX(i.In_Stock) AS In_Stock, MAX(i.Dept_ID) AS Dept_ID
+                FROM vw_AllInventory i
+                WHERE i.Store_ID = :storeId AND i.ItemNum = link.ItemNum
+            ) inventory
+            OUTER APPLY (
+                SELECT MAX(i.ItemName) AS ItemName, MAX(i.Dept_ID) AS Dept_ID
+                FROM vw_AllInventory i
+                WHERE i.Store_ID = '9999' AND i.ItemNum = link.ItemNum
+            ) referenceInventory
             LEFT JOIN Vendors vendor
               ON vendor.Vendor_Number = link.Vendor_Number
             LEFT JOIN Departments department

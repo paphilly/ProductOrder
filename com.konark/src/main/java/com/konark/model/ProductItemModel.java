@@ -29,6 +29,7 @@ public class ProductItemModel {
 	private String numberPerCase;
 
 	private BigDecimal quantityInStock;
+	private BigDecimal recentlyOrderedQuantity = BigDecimal.ZERO;
 
 	private String vendorName;
 
@@ -137,6 +138,12 @@ public class ProductItemModel {
 
 	public void setQuantityInStock(BigDecimal quantityInStock) {
 		this.quantityInStock = quantityInStock;
+	}
+
+	public BigDecimal getRecentlyOrderedQuantity() { return recentlyOrderedQuantity; }
+
+	public void setRecentlyOrderedQuantity(BigDecimal recentlyOrderedQuantity) {
+		this.recentlyOrderedQuantity = recentlyOrderedQuantity;
 	}
 
 	public String getVendorName() {

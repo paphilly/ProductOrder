@@ -14,8 +14,8 @@ public interface VendorRepository extends CrudRepository<VendorEntity, String>  
 			+ "FROM Vendors vendor "
 			+ "WHERE EXISTS ("
 			+ "    SELECT 1 FROM vw_AllInventoryVendors mapping "
-			+ "    WHERE LTRIM(RTRIM(mapping.Vendor_Number)) = LTRIM(RTRIM(vendor.Vendor_Number)) "
-			+ "    AND LTRIM(RTRIM(mapping.Store_ID)) = LTRIM(RTRIM(:storeID))"
+			+ "    WHERE mapping.Vendor_Number = LTRIM(RTRIM(vendor.Vendor_Number)) "
+			+ "    AND mapping.Store_ID = LTRIM(RTRIM(:storeID))"
 			+ ") "
 			+ "ORDER BY vendor.Company", nativeQuery = true)
 	List<VendorEntity> findByStoreID(@Param("storeID") String storeID);

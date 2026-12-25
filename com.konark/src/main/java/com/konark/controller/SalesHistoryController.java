@@ -42,9 +42,6 @@ public class SalesHistoryController {
 
 		if (sales != null && !sales.isEmpty()) {
 			Object[] salesColumns = sales.get(0);
-			try (java.io.FileWriter fw = new java.io.FileWriter("C:/ProductOrder/sales_columns.log", true)) {
-				fw.write("salesColumns len=" + salesColumns.length + " content=" + java.util.Arrays.toString(salesColumns) + "\n");
-			} catch (Exception ignored) {}
 
 			String itemName = (String) salesColumns[1];
 			BigDecimal seven = new BigDecimal(0.00);

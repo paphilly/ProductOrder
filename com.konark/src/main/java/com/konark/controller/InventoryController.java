@@ -38,6 +38,15 @@ public class InventoryController {
 		responseModel.addModel(InventoryModel.class.getSimpleName(), inventoryModel);
 		return ApplicationUtils.buildOkResponse(responseModel);
 	}
+
+	@GetMapping("/search")
+	private ResponseEntity<ResponseModel> searchStoreInventory(@RequestParam("storeID") String storeID,
+			@RequestParam("query") String query) {
+		ResponseModel responseModel = new ResponseModel();
+		InventoryModel inventoryModel = inventoryService.searchStoreInventory(storeID, query);
+		responseModel.addModel(InventoryModel.class.getSimpleName(), inventoryModel);
+		return ApplicationUtils.buildOkResponse(responseModel);
+	}
 	
 	@GetMapping("/product")
 	private ResponseEntity<ResponseModel> getStoreInventoryByItemName(@RequestParam("productName") String productName, @RequestParam("storeID") String storeID) {

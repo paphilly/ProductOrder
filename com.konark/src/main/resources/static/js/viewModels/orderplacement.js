@@ -22,6 +22,8 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
             self.draftSaveStatus = ko.observable('');
             self.draftSaveInProgress = ko.observable(false);
             self.draftSaveTimer = null;
+            self.draftSaveQueued = false;
+            self.draftSaveRetryDelay = 5000;
             self.pendingPlaceOrder = false;
             self.savedDraftSelectValue = ko.observable();
             self.draftDP = ko.observable(new oj.ArrayDataProvider([], {
@@ -67,14 +69,112 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
             self.showInventoryTableLoading = ko.observable(false);
             self.inventoryItemsDataBackup = ko.observable([]);
             self.storeInventorySearchDataBackup = ko.observable([]);
-            self.storeInventorySearchStoreID = null;
-            self.storeInventorySearchLoading = false;
+            self.inventorySearchRequestTimer = null;
+            self.inventorySearchRequestSequence = 0;
+            self.inventorySearchCache = new Map();
             self.inventorySearchDefaultQuery = '';
             self.isUpdateOrder = ko.observable(false);
             self.salesHistoryTable = ko.observable(false);
             self.salesHistoryTableLoading = ko.observable(false);
             self.storeSelectValue = ko.observable();
             self.productTableRefreshTimer = null;
+            var vendorRequestSequence = 0;
+            var selectionSequence = 0;
+            var referenceSequence = 0;
+            var catalogByKey = new Map();
+            var catalogByNumber = new Map();
+            var pendingReads = new Map();
+
+            function readOnce(url, success, failure) {
+                if (pendingReads.has(url)) {
+                    pendingReads.get(url).push({ success: success, failure: failure });
+                    return;
+                }
+                pendingReads.set(url, [{ success: success, failure: failure }]);
+                function finish(ok, result) {
+                    var listeners = pendingReads.get(url) || [];
+                    pendingReads.delete(url);
+                    listeners.forEach(function(listener) {
+                        var callback = ok ? listener.success : listener.failure;
+                        if (callback) callback(result);
+                    });
+                }
+                app.ajax('GET', url, function(result) { finish(true, result); }, '', '', 'application/json', undefined, undefined,
+                    function(error) { finish(false, error); });
+            }
+
+            // Operations are serialized so a delayed IndexedDB write cannot
+            // resurrect a snapshot after its matching server save has cleared it.
+            var recoveryQueue = Promise.resolve();
+            function recoveryOperation(mode, action) {
+                recoveryQueue = recoveryQueue.then(function() {
+                    return new Promise(function(resolve) {
+                        if (!window.indexedDB) return resolve();
+                        var request = window.indexedDB.open('product-order-recovery', 1);
+                        request.onupgradeneeded = function() { request.result.createObjectStore('drafts'); };
+                        request.onerror = function() { resolve(); };
+                        request.onsuccess = function() {
+                            var db = request.result;
+                            try {
+                                var transaction = db.transaction('drafts', mode);
+                                action(transaction.objectStore('drafts'));
+                                transaction.oncomplete = transaction.onerror = transaction.onabort = function() { db.close(); resolve(); };
+                            } catch (error) { db.close(); resolve(); }
+                        };
+                    });
+                }).catch(function() {});
+            }
+            function recoveryKey(draftId) {
+                var user = typeof appControls.loggedInUser === 'function' && appControls.loggedInUser();
+                var store = self.storeSelectValue(), vendor = self.vendorSelectValue();
+                return user && store && vendor ? JSON.stringify([String(user), String(store), String(vendor), String(draftId || '')]) : null;
+            }
+            function persistRecovery() {
+                var key = recoveryKey(self.draftOrderID());
+                if (!key) return;
+                var snapshot = JSON.parse(knockoutMap.toJSON(buildOrderPostModel()));
+                recoveryOperation('readwrite', function(store) { store.put(snapshot, key); });
+            }
+            function clearRecoveryIfMatching(key, snapshot) {
+                if (!key) return;
+                var serialized = JSON.stringify(snapshot);
+                recoveryOperation('readwrite', function(store) {
+                    var request = store.get(key);
+                    request.onsuccess = function() {
+                        if (JSON.stringify(request.result) === serialized) store.delete(key);
+                    };
+                });
+            }
+            function offerRecovery() {
+                var key = recoveryKey(self.draftOrderID());
+                var sequence = selectionSequence;
+                var current = JSON.stringify(buildOrderPostModel());
+                if (!key) return;
+                recoveryOperation('readonly', function(store) {
+                    var request = store.get(key);
+                    request.onsuccess = function() {
+                        var snapshot = request.result;
+                        if (!snapshot || sequence !== selectionSequence || key !== recoveryKey(self.draftOrderID())
+                                || current !== JSON.stringify(buildOrderPostModel())) return;
+                        if (!window.confirm('An unsaved local order was found for this store, vendor and draft. Restore it? This replaces the displayed quantities.')) return;
+                        applyRestoredDraft(snapshot);
+                        self.draftSaveStatus('Local changes restored — save when ready');
+                    };
+                });
+            }
+
+            self.productIdentity = function(item) {
+                return JSON.stringify([String(item.vendorNumber || ''), String(item.vendorPartNumber || ''), String(item.itemNumber || '')]);
+            };
+
+            function indexCatalog(items) {
+                catalogByKey = new Map();
+                catalogByNumber = new Map();
+                (items || []).forEach(function(item) {
+                    catalogByKey.set(self.productIdentity(item), item);
+                    if (!catalogByNumber.has(item.itemNumber)) catalogByNumber.set(item.itemNumber, item);
+                });
+            }
 
             self.productCategoryFilterDP = ko.pureComputed(function() {
                 return new oj.ArrayDataProvider(self.categoryOptions(), {
@@ -89,7 +189,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
             self.loadStores = function() {
                 var apiURL = appControls.serviceURL("stores", {});
-                app.ajax("GET", apiURL, function(responseModel) {
+                readOnce(apiURL, function(responseModel) {
                     var stores = (responseModel && responseModel.data && responseModel.data.Stores) || {};
                     var storeKeys = Object.keys(stores);
                     self.storeDP = new oj.ArrayDataProvider(buildStores(stores), {
@@ -100,7 +200,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                         self.storeSelectValue(initialStore);
                         self.loadVendors(initialStore);
                     }
-                }, "", "", "application/json");
+                });
 
             };
 
@@ -134,11 +234,13 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
             self.loadVendors = function(storeID, onLoaded) {
                 self.showMessage(false);
+                var requestSequence = ++vendorRequestSequence;
 
                 var params = {};
                 params.storeID = storeID || self.storeSelectValue();
                 var apiURL = appControls.serviceURL("vendors", params);
-                app.ajax("GET", apiURL, function(responseModel) {
+                readOnce(apiURL, function(responseModel) {
+                    if (requestSequence !== vendorRequestSequence) return;
                     var vendors = responseModel && responseModel.data && responseModel.data.VendorModel
                         ? responseModel.data.VendorModel.vendors : [];
                     self.vendorDP(new oj.ArrayDataProvider(buildVendors(vendors || []), {
@@ -154,7 +256,12 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                     // The provider assignment above is the render trigger.  The
                     // optional animation previously threw in some JET upgrade
                     // timings and prevented the vendor selector from updating.
-                }, "", "", "application/json");
+                }, function() {
+                    if (requestSequence !== vendorRequestSequence) return;
+                    self.loadingStatus.isBusy(false);
+                    showMessages("error", "Could not load vendors. Select the store again.");
+                    self.showMessage(true);
+                });
 
             };
 
@@ -212,9 +319,11 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
             };
 
             function loadSavedDraftById(draftID) {
+                var requestSequence = ++selectionSequence;
                 self.draftSaveStatus('Loading draft…');
                 var apiURL = appControls.serviceURL('productorder/drafts/' + encodeURIComponent(draftID));
                 app.ajax('GET', apiURL, function(responseModel) {
+                    if (requestSequence !== selectionSequence) return;
                     var draft = responseModel && responseModel.data && responseModel.data.draft;
                     if (!draft) {
                         self.draftSaveStatus('Draft could not be loaded');
@@ -229,6 +338,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                     self.deptSelectValue(['All']);
                     self.showAllProductsSwitchValue(true);
                     self.loadVendors(draft.storeID, function() {
+                        if (requestSequence !== selectionSequence) return;
                         self.vendorSelectValue(draft.vendorNumber);
                         self.loadVendorItemsById(draft.vendorNumber, draft);
                     });
@@ -364,28 +474,26 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
             /*Inventory search code starts here*/
             self.handleInventorySearchValueAction = (event) => {
-                self.showInventoryTable(false);
                 var detail = event.detail;
                 var selectedKey = detail.itemContext && detail.itemContext.key;
                 var matches = selectedKey
-                    ? getInventorySearchCandidates().filter(item => item.itemNumber === selectedKey)
-                    : getFuzzyInventoryMatches(detail.value || self.inventorySearchDefaultQuery);
+                    ? self.storeInventorySearchDataBackup().filter(item => item.itemNumber === selectedKey)
+                    : [];
 
-                setInventorySearchResults(matches);
-
-                self.showInventoryTable(true);
+                if (selectedKey) {
+                    setInventorySearchResults(matches);
+                    self.showInventoryTable(true);
+                } else {
+                    searchStoreInventory(detail.value || self.inventorySearchDefaultQuery, false);
+                }
             };
 
             self.handleInventorySearchRawValueChanged = function(event) {
                 var query = event.detail.value || '';
                 if (normalizeSearchText(query).length < 2) {
-                    showInventoryMatchesForQuery(self.inventorySearchDefaultQuery);
-                    return;
+                    query = self.inventorySearchDefaultQuery;
                 }
-
-                var matches = getFuzzyInventoryMatches(query);
-                setInventorySearchResults(matches);
-                buildProductSearchInventoryDataProvider(matches, query);
+                searchStoreInventory(query, true);
             };
 
             function normalizeSearchText(value) {
@@ -465,24 +573,68 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                 if (initialQuery) {
                     self.inventorySearchDefaultQuery = initialQuery;
                 }
-                if (!storeID || self.storeInventorySearchLoading) {
+                if (!storeID) {
                     return;
                 }
-                if (self.storeInventorySearchStoreID === storeID) {
-                    showInventoryMatchesForQuery(self.inventorySearchDefaultQuery);
+                searchStoreInventory(self.inventorySearchDefaultQuery, false);
+            }
+
+            function searchStoreInventory(query, debounce) {
+                var storeID = self.storeSelectValue();
+                var normalizedQuery = String(query || '').trim();
+                if (!storeID || normalizeSearchText(normalizedQuery).length < 2) {
+                    return;
+                }
+                if (self.inventorySearchRequestTimer) {
+                    clearTimeout(self.inventorySearchRequestTimer);
+                    self.inventorySearchRequestTimer = null;
+                }
+
+                var requestSequence = ++self.inventorySearchRequestSequence;
+                var cacheKey = String(storeID) + '|' + normalizeSearchText(normalizedQuery);
+                if (self.inventorySearchCache.has(cacheKey)) {
+                    self.storeInventorySearchDataBackup(self.inventorySearchCache.get(cacheKey));
+                    showInventoryMatchesForQuery(normalizedQuery);
                     return;
                 }
 
-                self.storeInventorySearchLoading = true;
-                var apiURL = appControls.serviceURL("inventory/store", { storeID: storeID });
-                app.ajax("GET", apiURL, function(responseModel) {
-                    var inventory = responseModel.data.InventoryModel.inventory || [];
-                    self.storeInventorySearchDataBackup(inventory);
-                    self.storeInventorySearchStoreID = storeID;
-                    self.storeInventorySearchLoading = false;
-
-                    showInventoryMatchesForQuery(self.inventorySearchDefaultQuery);
-                }, "", "", "application/json");
+                self.showInventoryTableLoading(true);
+                self.showInventoryTable(false);
+                var runSearch = function() {
+                    self.inventorySearchRequestTimer = null;
+                    var apiURL = appControls.serviceURL("inventory/search", {
+                        storeID: storeID,
+                        query: normalizedQuery
+                    });
+                    app.ajax("GET", apiURL, function(responseModel) {
+                        if (requestSequence !== self.inventorySearchRequestSequence) {
+                            return;
+                        }
+                        var inventory = responseModel && responseModel.data
+                            && responseModel.data.InventoryModel
+                            ? responseModel.data.InventoryModel.inventory || [] : [];
+                        if (!inventory.length && !(responseModel && responseModel.data)) {
+                            self.showInventoryTableLoading(false);
+                            return;
+                        }
+                        self.storeInventorySearchDataBackup(inventory);
+                        self.inventorySearchCache.set(cacheKey, inventory);
+                        if (self.inventorySearchCache.size > 100) {
+                            self.inventorySearchCache.delete(self.inventorySearchCache.keys().next().value);
+                        }
+                        showInventoryMatchesForQuery(normalizedQuery);
+                    }, "", "", "application/json", undefined, undefined, function() {
+                        if (requestSequence === self.inventorySearchRequestSequence) {
+                            self.showInventoryTableLoading(false);
+                            self.showInventoryTable(true);
+                        }
+                    });
+                };
+                if (debounce) {
+                    self.inventorySearchRequestTimer = window.setTimeout(runSearch, 250);
+                } else {
+                    runSearch();
+                }
             }
 
             function getFuzzyInventoryMatches(query) {
@@ -512,6 +664,8 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
     /*Store Value change handler*/
             self.storeValueActionHandler = (event) => {
+                selectionSequence++;
+                referenceSequence++;
                 self.showMessage(false);
                 // Reference and sales panels are item-specific; keep them hidden
                 // until the user selects a product in the catalog.
@@ -531,8 +685,11 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 	               // self.deptSelectValue(['All']);
 	               self.vendorSelectValue(null);
 	               self.storeInventorySearchDataBackup([]);
-	               self.storeInventorySearchStoreID = null;
-                self.storeInventorySearchLoading = false;
+                self.inventorySearchRequestSequence++;
+                if (self.inventorySearchRequestTimer) {
+                    clearTimeout(self.inventorySearchRequestTimer);
+                    self.inventorySearchRequestTimer = null;
+                }
                self.inventorySearchDefaultQuery = '';
 	               clearDraftState();
 	               self.loadVendors(event.detail.value);
@@ -542,6 +699,8 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
             /*Vendor Value change handler*/
             self.vendorValueActionHandler = (event) => {
+                var requestSequence = ++selectionSequence;
+                referenceSequence++;
                 self.showMessage(false);
                 self.showVendorReferenceSection(false);
                 self.showAllProductsSwitchValue(true);
@@ -558,6 +717,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 	                self.deptSelectValue(['All']);
 	                var selectedStore = String(self.storeSelectValue());
 	                self.loadSavedDrafts(function(drafts) {
+	                    if (requestSequence !== selectionSequence) return;
 	                    var matchingDraft = drafts.find(function(draft) {
 	                        return String(draft.storeID) === selectedStore
 	                            && String(draft.vendorNumber) === String(vendorValue);
@@ -575,6 +735,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
             /* Load all product based on given vendor id*/
             self.loadVendorItemsById = function(vendorId, restoredDraft) {
+                var requestSequence = ++selectionSequence;
                 self.step(0);
                 self.isProductTableLoad(false);
                 self.isProductTableLoadisBusy(true);
@@ -584,8 +745,10 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
               //  urlParms.storeID = '1001';
                urlParms.storeID = self.storeSelectValue();
                 var apiURL = appControls.serviceURL("vendorItems/productorder", urlParms);
-                app.ajax("GET", apiURL, function(responseModel) {
+                readOnce(apiURL, function(responseModel) {
+                    if (requestSequence !== selectionSequence) return;
                     self.vendorItemsDataBackup(responseModel.data.ProductOrderModel.productItems);
+                    indexCatalog(self.vendorItemsDataBackup());
                     updateCategoryOptions(self.vendorItemsDataBackup());
                     self.categoryFilterValue('All');
                     var filteredData = getFilteredProducts();
@@ -603,6 +766,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                     }
                     self.isProductTableLoad(true);
                     self.isProductTableLoadisBusy(false);
+                    offerRecovery();
 
                     if (restoredDraft) {
                         // The table is removed while its data is loading. Rebind
@@ -623,7 +787,13 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                     self.loadingStatus.isBusy(false);
                     self.loadingStatus.isLoaded(true);
 
-                }, "", "", "application/json");
+                }, function() {
+                    if (requestSequence !== selectionSequence) return;
+                    self.isProductTableLoadisBusy(false);
+                    self.loadingStatus.isBusy(false);
+                    showMessages("error", "Could not load products. Select the vendor again.");
+                    self.showMessage(true);
+                });
 
             };
 
@@ -705,6 +875,14 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
                 );
                 if (self.storeInventorySwitchValue()) {
+                    dataArray.push({
+                        "headerText": 'Recently Ordered (30d)',
+                        "sortProperty": 'recentlyOrderedQuantity',
+                        "field": 'recentlyOrderedQuantity',
+                        "resizable": "enabled",
+                        "headerClassName": 'kn-table-header-class',
+                        'headerStyle': "color : black;font-size: 1em;font-weight: 600;width: 4em;text-align: center;",
+                    });
                     dataArray.push({
                         "headerText": 'Current Inventory',
                         "sortProperty": 'quantityInStock',
@@ -817,9 +995,6 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
             self.progressValue = ko.pureComputed(() => {
                 return Math.min(self.step(), 100);
             });
-            window.setInterval(() => {
-                self.step((self.step() + 1) % 100);
-            }, 30);
 
 
 
@@ -934,6 +1109,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                 self.draftOrderID(null);
                 self.draftSaveStatus('');
                 self.draftSaveInProgress(false);
+                self.draftSaveQueued = false;
                 self.pendingPlaceOrder = false;
                 self.productDetailsToPost([]);
             }
@@ -990,6 +1166,7 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                 // Oracle JET observe restored values instead of retaining the
                 // pre-draft row objects.
                 self.vendorItemsDataBackup(catalog);
+                indexCatalog(catalog);
                 self.productDetailsToPost(restoredItems);
                 self.draftOrderID(draft.productOrderID);
                 self.savedDraftSelectValue(draft.productOrderID);
@@ -1015,9 +1192,18 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
             function queueDraftSave() {
                 if (self.draftSaveTimer) {
                     clearTimeout(self.draftSaveTimer);
+                    self.draftSaveTimer = null;
                 }
                 if (self.productDetailsToPost().length < 1) {
                     self.draftSaveStatus('');
+                    return;
+                }
+                if (self.draftSaveInProgress()) {
+                    // Draft saves replace all order lines. Serialize writes so
+                    // a slower earlier request cannot overwrite a newer full
+                    // snapshot with stale/partial quantities.
+                    self.draftSaveQueued = true;
+                    self.draftSaveStatus('Saving latest changes…');
                     return;
                 }
                 self.draftSaveStatus('Saving draft…');
@@ -1026,26 +1212,73 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
             function saveDraftOrder() {
                 self.draftSaveTimer = null;
+                if (self.draftSaveInProgress()) {
+                    self.draftSaveQueued = true;
+                    return;
+                }
                 if (self.productDetailsToPost().length < 1) {
                     return;
                 }
                 self.draftSaveInProgress(true);
+                var requestSequence = selectionSequence;
+                var savedSnapshot = JSON.parse(knockoutMap.toJSON(buildOrderPostModel()));
+                var savedRecoveryKey = recoveryKey(self.draftOrderID());
                 var apiURL = appControls.serviceURL('productorder/draft');
+                var isNewDraft = !self.draftOrderID();
                 app.ajax('POST', apiURL, function(responseModel) {
+                    if (requestSequence !== selectionSequence) return;
                     self.draftSaveInProgress(false);
                     if (responseModel && responseModel.data && responseModel.data.productOrderID) {
+                        self.draftSaveRetryDelay = 5000;
                         self.draftOrderID(responseModel.data.productOrderID);
+                        clearRecoveryIfMatching(savedRecoveryKey, savedSnapshot);
+                        if (self.draftSaveQueued) {
+                            var latestSnapshot = JSON.parse(knockoutMap.toJSON(buildOrderPostModel()));
+                            var oldSnapshot = Object.assign({}, latestSnapshot, { productOrderID: savedSnapshot.productOrderID });
+                            persistRecovery();
+                            clearRecoveryIfMatching(savedRecoveryKey, oldSnapshot);
+                        }
                         self.savedDraftSelectValue(responseModel.data.productOrderID);
                         self.draftSaveStatus('Draft saved');
-                        self.loadSavedDrafts();
+                        // Refresh the picker only once when this draft is first
+                        // created; reloading the whole draft list after every
+                        // autosave added avoidable latency and database traffic.
+                        if (isNewDraft) {
+                            self.loadSavedDrafts();
+                        }
                     } else {
-                        self.draftSaveStatus('Draft save failed');
+                        retryDraftSave();
+                        return;
                     }
                     if (self.pendingPlaceOrder) {
-                        self.pendingPlaceOrder = false;
-                        submitCommittedOrder();
+                        if (self.draftSaveQueued) {
+                            self.draftSaveQueued = false;
+                            self.draftSaveTimer = window.setTimeout(saveDraftOrder, 250);
+                        } else {
+                            self.pendingPlaceOrder = false;
+                            submitCommittedOrder();
+                        }
+                    } else if (self.draftSaveQueued) {
+                        self.draftSaveQueued = false;
+                        self.draftSaveStatus('Saving latest changes…');
+                        self.draftSaveTimer = window.setTimeout(saveDraftOrder, 250);
                     }
-                }, knockoutMap.toJSON(buildOrderPostModel()), 'JSON', 'application/json');
+                }, knockoutMap.toJSON(buildOrderPostModel()), 'JSON', 'application/json', undefined, undefined, function() {
+                    if (requestSequence !== selectionSequence) return;
+                    self.draftSaveInProgress(false);
+                    retryDraftSave();
+                });
+            }
+
+            function retryDraftSave() {
+                self.draftSaveQueued = false;
+                self.draftSaveStatus('Connection issue — retrying draft save…');
+                if (self.draftSaveTimer) {
+                    clearTimeout(self.draftSaveTimer);
+                }
+                var retryDelay = self.draftSaveRetryDelay;
+                self.draftSaveRetryDelay = Math.min(self.draftSaveRetryDelay * 2, 30000);
+                self.draftSaveTimer = window.setTimeout(saveDraftOrder, retryDelay);
             }
 
 
@@ -1054,17 +1287,17 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                 var itemID = event.currentTarget.id;
                 var itemQty = event.detail.value;
 
-                var filteredDataWithID = self.vendorItemsDataBackup().filter(item => item.vendorNumber + item.vendorPartNumber === itemID);
-                filteredDataWithID[0].quantityOrdered = itemQty;
-                if (self.productDetailsToPost().filter(item => item.vendorNumber + item.vendorPartNumber === filteredDataWithID[0].vendorNumber + filteredDataWithID[0].vendorPartNumber).length > 0) {
-                    self.productDetailsToPost().splice(self.productDetailsToPost().findIndex(e => e.vendorNumber + e.vendorPartNumber === (filteredDataWithID[0].vendorNumber + filteredDataWithID[0].vendorPartNumber)), 1);
-                    self.productDetailsToPost().push(filteredDataWithID[0]);
-                } else {
-                    self.productDetailsToPost().push(filteredDataWithID[0]);
-                }
-                // Remove 0 qty items to post.
-                self.productDetailsToPost(self.productDetailsToPost().filter(e => e.quantityOrdered !== 0));
+                var item = catalogByKey.get(itemID);
+                if (!item) return;
+                item.quantityOrdered = itemQty;
+                var selectedItems = new Map(self.productDetailsToPost().map(function(selected) {
+                    return [self.productIdentity(selected), selected];
+                }));
+                if (Number(itemQty) > 0) selectedItems.set(itemID, item);
+                else selectedItems.delete(itemID);
+                self.productDetailsToPost(Array.from(selectedItems.values()));
                 buildOrderTotalValue();
+                persistRecovery();
                 queueDraftSave();
             };
 
@@ -1087,8 +1320,11 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
 
                 self.disabledClass('kn-disabled');
                 self.productOrderLoading(true);
+                var committedSnapshot = JSON.parse(knockoutMap.toJSON(buildOrderPostModel()));
+                var committedRecoveryKey = recoveryKey(self.draftOrderID());
                 var apiURL = appControls.serviceURL('productorder');
                 app.ajax("POST", apiURL, function(responseModel) {
+                    clearRecoveryIfMatching(committedRecoveryKey, committedSnapshot);
                     self.disabledClass(null);
                     if (responseModel && responseModel.data && responseModel.data.pdfBase64) {
                         downloadOrderPdf(responseModel.data.pdfBase64, responseModel.data.productOrderID);
@@ -1209,16 +1445,18 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
             /*Product table selection listener. used to load vendor reference section */
 
             self.productTableSelectionListener = function(selectedRowValue) {
-                var fullRowData = self.vendorItemsDataBackup().filter(item => item.itemNumber === selectedRowValue);
+                var selected = catalogByNumber.get(selectedRowValue);
+                if (!selected) return;
+                var requestSequence = ++referenceSequence;
                 var urlParms = {};
-                urlParms.itemNumber = fullRowData[0].itemNumber;
-                urlParms.vendorNumber = fullRowData[0].vendorNumber;
+                urlParms.itemNumber = selected.itemNumber;
+                urlParms.vendorNumber = selected.vendorNumber;
                 self.showVendorReferenceTable(false);
                 self.showInventoryTable(false);
                 self.showVendorReferenceTableLoading(true);
                 self.showInventoryTableLoading(true);
                 self.showVendorReferenceSection(true);
-                var selectedInventoryQuery = fullRowData[0].vendorItemName || fullRowData[0].itemName;
+                var selectedInventoryQuery = selected.vendorItemName || selected.itemName;
                 self.inventorySearchDefaultQuery = selectedInventoryQuery;
                 self.inventorySearchValue(null);
                 self.inventorySearchRawValue('');
@@ -1228,7 +1466,8 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                 self.salesHistoryTable(false);
 
                 var apiURL = appControls.serviceURL("vendorItems/reference", urlParms);
-                app.ajax("GET", apiURL, function(responseModel) {
+                readOnce(apiURL, function(responseModel) {
+                    if (requestSequence !== referenceSequence) return;
                     self.vendorReferenceTableDataProvider = new oj.ArrayDataProvider(responseModel.data.ProductOrderModel.productItems, {
                         keyAttributes: "vendorNumber"
                     });
@@ -1236,19 +1475,30 @@ define(['require', 'ojs/ojcore', 'knockout', 'knockout', 'ojs/ojrouter', 'appCon
                     self.showVendorReferenceTable(true);
 
 
-                }, "", "", "application/json");
+                }, function() {
+                    if (requestSequence !== referenceSequence) return;
+                    self.showVendorReferenceTableLoading(false);
+                    showMessages("error", "Vendor reference unavailable");
+                    self.showMessage(true);
+                });
 
                 var urlParms2 = {};
-                urlParms2.itemNumber = fullRowData[0].itemNumber;
+                urlParms2.itemNumber = selected.itemNumber;
                 urlParms2.storeID = self.storeSelectValue();
                 var apiURL2 = appControls.serviceURL("salesHistory", urlParms2);
-                app.ajax("GET", apiURL2, function(responseModel) {
+                readOnce(apiURL2, function(responseModel) {
+                    if (requestSequence !== referenceSequence) return;
                     self.salesHistoryTableDataProvider = new oj.ArrayDataProvider(responseModel.data.Sales, {
                         keyAttributes: "vendorItemName"
                     });
                     self.salesHistoryTableLoading(false);
                     self.salesHistoryTable(true);
-                }, "", "", "application/json");
+                }, function() {
+                    if (requestSequence !== referenceSequence) return;
+                    self.salesHistoryTableLoading(false);
+                    showMessages("error", "Sales history unavailable");
+                    self.showMessage(true);
+                });
 
 
             };
